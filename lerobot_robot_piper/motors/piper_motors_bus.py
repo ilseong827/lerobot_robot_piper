@@ -6,19 +6,31 @@ from piper_sdk import C_PiperInterface_V2
 from wego_piper.port_handler import PortHandler
 
 from lerobot.motors import Motor, MotorCalibration, MotorNormMode
-from lerobot.motors.motors_bus import MotorsBusBase
+from lerobot.motors.motors_bus import MotorsBus
 
 from .tables import (
     INITIALIZE_POSITION,
+    MODEL_BAUDRATE_TABLE,
+    MODEL_ENCODING_TABLE,
+    MODEL_NUMBER_TABLE,
     MODEL_RESOLUTION_TABLE,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class PiperMotorsBus(MotorsBusBase):
+class PiperMotorsBus(MotorsBus):
 
     apply_drive_mode = False
+    available_baudrates = [1000000]
+    default_baudrate = 1000000
+    default_timeout = 1000
+    model_baudrate_table = {model: [1000000] for model in MODEL_BAUDRATE_TABLE}
+    model_ctrl_table = {model: {} for model in MODEL_NUMBER_TABLE}
+    model_encoding_table = MODEL_ENCODING_TABLE
+    model_number_table = MODEL_NUMBER_TABLE
+    model_resolution_table = MODEL_RESOLUTION_TABLE
+    normalized_data = ["Present_Position", "Goal_Position"]
 
     def __init__(
         self,
@@ -35,7 +47,7 @@ class PiperMotorsBus(MotorsBusBase):
         self.piper = C_PiperInterface_V2(port)
         logger.info(f"{id} : {port} is selected.")
 
-    # ---- MotorsBusBase abstract implementations ----
+    # ---- MotorsBus abstract implementations ----
 
     @property
     def is_connected(self) -> bool:
@@ -47,9 +59,14 @@ class PiperMotorsBus(MotorsBusBase):
             raise ConnectionError(f"Failed to open port for {self.id}")
         self._is_connected = True
 
-    def disconnect(self, disable_torque: bool = True) -> None:
-        if disable_torque:
+    def disconnect(self, disable_torque: bool = True, park: bool | None = None) -> None:
+        # Separate parking from torque release so experiments can keep torque on
+        # after moving to a safe pose, then release it manually if needed.
+        if park is None:
+            park = disable_torque
+        if park:
             self.parking()
+        if disable_torque:
             self.piper.DisablePiper()
         self.port_handler.closePort()
         self._is_connected = False
@@ -75,15 +92,15 @@ class PiperMotorsBus(MotorsBusBase):
         self.set_action(values, is_conv=True)
 
     def enable_torque(self, motors: str | list[str] | None = None, num_retry: int = 0) -> None:
-        retry = 50  # 5 seconds max
+        retry = num_retry if num_retry > 0 else 50  # 5 seconds max by default
         while not self.piper.EnablePiper() and retry:
             retry -= 1
             time.sleep(0.1)
-        logger.info(f"{self.piper.GetArmEnableStatus()}")
         if not retry:
-            logger.warning(f"{self.id} enable_torque timed out, continuing anyway")
-        else:
-            logger.info(f"{self.id} torque on.")
+            enable_status = self.piper.GetArmEnableStatus()
+            raise ConnectionError(f"{self.id} enable_torque timed out: {enable_status}")
+        logger.info(f"{self.piper.GetArmEnableStatus()}")
+        logger.info(f"{self.id} torque on.")
 
     def disable_torque(self, motors: str | list[str] | None = None, num_retry: int = 0) -> None:
         self.piper.DisablePiper()
@@ -93,6 +110,38 @@ class PiperMotorsBus(MotorsBusBase):
 
     def write_calibration(self, calibration_dict: dict[str, MotorCalibration], cache: bool = True) -> None:
         self.calibration = calibration_dict
+
+    # ---- MotorsBus serial-protocol compatibility ----
+
+    def _assert_protocol_is_compatible(self, instruction_name: str) -> None:
+        pass
+
+    def _handshake(self) -> None:
+        pass
+
+    def _find_single_motor(self, motor: str, initial_baudrate: int | None = None) -> tuple[int, int]:
+        raise NotImplementedError("Piper CAN bus does not support single motor discovery.")
+
+    def configure_motors(self) -> None:
+        pass
+
+    def _disable_torque(self, motor: int, model: str, num_retry: int = 0) -> None:
+        self.disable_torque(num_retry=num_retry)
+
+    def _get_half_turn_homings(self, positions: dict[str | int, int | float]) -> dict[str | int, int | float]:
+        raise NotImplementedError("Piper CAN bus uses static calibration ranges.")
+
+    def _encode_sign(self, data_name: str, ids_values: dict[int, int]) -> dict[int, int]:
+        return ids_values
+
+    def _decode_sign(self, data_name: str, ids_values: dict[int, int]) -> dict[int, int]:
+        return ids_values
+
+    def _split_into_byte_chunks(self, value: int, length: int) -> list[int]:
+        return [(value >> (8 * idx)) & 0xFF for idx in range(length)]
+
+    def broadcast_ping(self, num_retry: int = 0, raise_on_error: bool = False) -> dict[int, int] | None:
+        return {motor.id: motor.id for motor in self.motors.values()}
 
     # ---- Piper-specific methods ----
 
